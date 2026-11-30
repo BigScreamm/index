@@ -155,6 +155,8 @@ Yönetim paneli → **Medya** sekmesindeki **TV YouTube akışı** kutusu sunucu
 
 **TV'de YouTube videosu birkaç saniye sonra donup kalıyorsa (Kasım 2026'da düzeltildi):** TV videoyu "buradan sonuna kadar" biçiminde parça parça ister; YouTube bu tür büyük istekleri kasıtlı yavaşlattığı için veri yetişmiyor, görüntü donuyordu. Sunucu artık veriyi YouTube'dan 8 MB'lık küçük parçalar halinde çekip TV'ye kesintisiz aktarır (yt-dlp'nin kendi indirme yöntemi); bir parça koparsa kaldığı yerden devam eder. Diske yine hiçbir şey yazılmaz. Günlükte artık her parça için değil, akış başında tek satır görünür: `[YouTube] aktarım başladı: 35.7 MB, 8 MB'lık parçalarla`.
 
+**Günlükte sürekli `aktarım kesildi … 16384. bayttan yeniden deneniyor` ve `MaxListenersExceededWarning` görünüyorsa (30 Kasım 2026'da düzeltildi):** TV, tamponu dolunca okumayı bilerek bir süre durdurur. Eski sürüm bu bekleyişi "bağlantı öldü" sanıp 20 saniyede bir bağlantıyı koparıyor, her seferinde yeni bir dinleyici ekliyordu. Artık TV'nin beklemesi süre sayacına sayılmaz; yalnızca TV veri isterken kaynak 25 saniye hiç veri göndermezse yeniden bağlanılır. Kopma olursa TV'nin boşalması beklenir, sonra kaldığı yerden devam edilir. Bu satırlar arada bir (gerçek ağ kopmasında) görülebilir; art arda görünmemelidir.
+
 ## Son denetim sonrası değişiklikler (güvenlik ve dayanıklılık)
 
 - **Parola**: artık `scrypt` ile özetlenerek saklanır; eski kayıtlar ilk girişte otomatik yükseltilir. Oturum jetonları 12 saat geçerlidir, çıkışta iptal edilir. 8 hatalı denemeden sonra o IP 5 dakika engellenir.

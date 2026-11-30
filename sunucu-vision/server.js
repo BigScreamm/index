@@ -342,7 +342,8 @@ function upstreamGet(url, range, redirects, cb) {
   var answered = false;
   var up = mod.get(url, { headers: headers, rejectUnauthorized: !ytInsecure, ca: caForNode }, function (r) {
     if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location && redirects < 4) { r.resume(); answered = true; return upstreamGet(r.headers.location, range, redirects + 1, cb); }
-    answered = true; cb(null, r, url, up);
+    answered = true; up.setTimeout(0); /* gövde: sessizliği pipeUpstream'in bekçisi izler (duraklatma süresini saymadan) */
+    cb(null, r, url, up);
   });
   up.on("error", function (e) {
     if (answered) return; /* yanıt geldikten sonraki kopuş yanıt akışında ('aborted'/'error') ele alınır */
@@ -352,19 +353,36 @@ function upstreamGet(url, range, redirects, cb) {
     }
     cb(e);
   });
-  up.setTimeout(20000, function () { up.destroy(new Error("zaman aşımı (20 sn veri yok)")); });
+  up.setTimeout(20000, function () { if (!answered) up.destroy(new Error("zaman aşımı (20 sn yanıt yok)")); });
   return up;
 }
 function pipeUpstream(url, req, res, redirects, onFail) {
   var rm = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ""));
   var start = rm ? +rm[1] : 0, wantEnd = rm && rm[2] !== "" ? +rm[2] : -1;
-  var pos = start, end = -1, total = -1, cur = null, closed = false, retries = 0, srcUrl = url;
-  res.on("close", function () { closed = true; if (cur) { try { cur.destroy(); } catch (e) {} } });
+  var pos = start, end = -1, total = -1, cur = null, curResp = null, closed = false, retries = 0, srcUrl = url, lastData = Date.now(), waiting = false, failPos = -1;
+  /* TV ara belleği dolunca okumayı bırakır; o sırada YouTube'dan okuma DURAKLATILIR (bellek şişmesin). Bu bilinçli bekleme
+     kopma sayılmaz: bekçi yalnız akış duraklatılmamışken 25 sn veri gelmezse bağlantıyı kapatır. (Eskiden 20 sn'lik soket
+     zaman aşımı duraklamayı da kopma sayıyor, her 20 sn'de 16 KB ilerleyen bir döngü oluşuyordu.) */
+  var watch = setInterval(function () {
+    if (closed || !cur || !curResp) return;
+    if (curResp.isPaused()) { lastData = Date.now(); return; }
+    if (Date.now() - lastData > 25000) { try { cur.destroy(new Error("25 sn veri gelmedi")); } catch (e) {} }
+  }, 5000);
+  /* Tek "drain" dinleyicisi: TV yeniden okuyunca o anki YouTube yanıtı sürdürülür (her duraklamada yeni dinleyici eklenmez) */
+  var onDrain = function () { if (curResp && curResp.isPaused()) { lastData = Date.now(); curResp.resume(); } };
+  res.on("drain", onDrain);
+  res.on("close", function () { closed = true; clearInterval(watch); res.removeListener("drain", onDrain); if (cur) { try { cur.destroy(); } catch (e) {} } });
   function chunkRange() { var last = pos + YT_CHUNK - 1; if (end >= 0 && last > end) last = end; return "bytes=" + pos + "-" + last; }
   function fail(why) {
     if (closed) return;
     if (res.headersSent) {
-      if (retries < 2) { retries++; console.log("[YouTube] aktarım kesildi (" + why + "), " + pos + ". bayttan yeniden deneniyor"); return next(); }
+      curResp = null; failPos = pos;
+      if (retries < 3) {
+        retries++; console.log("[YouTube] aktarım kesildi (" + why + "), " + pos + ". bayttan yeniden deneniyor");
+        /* TV şu an okumuyorsa yeniden bağlanmayı TV okumaya dönene kadar ertele (boşuna bağlanıp kopmasın) */
+        if (res.writableNeedDrain) { if (!waiting) { waiting = true; res.once("drain", function () { waiting = false; next(); }); } return; }
+        return next();
+      }
       console.log("[YouTube] aktarım kesildi: " + why); try { res.destroy(); } catch (e) {} return;
     }
     console.log("[YouTube] bağlantı hatası: " + why); onFail(0);
@@ -374,6 +392,7 @@ function pipeUpstream(url, req, res, redirects, onFail) {
     cur = upstreamGet(srcUrl, chunkRange(), redirects, function (err, r, finalUrl) {
       if (closed) { if (r) r.resume(); return; }
       if (err) return fail(err.code || err.message);
+      curResp = r; lastData = Date.now();
       var settled = false; /* bir parçanın sonu tek kez işlenir: 'end', 'error' ve 'aborted' birlikte gelebilir */
       var once = function (fn) { return function (x) { if (settled) return; settled = true; fn(x); }; };
       if (r.statusCode === 416 && !res.headersSent) { r.resume(); res.writeHead(416, { "Content-Range": r.headers["content-range"] || "bytes */*" }); return res.end(); } /* dosya dışı aralık: TV'ye olduğu gibi */
@@ -396,10 +415,11 @@ function pipeUpstream(url, req, res, redirects, onFail) {
       }
       r.on("data", function (c) {
         if (pos + c.length > end + 1) c = c.slice(0, end + 1 - pos); /* fazla gelen veri gönderilmez */
-        pos += c.length; retries = 0;
-        if (c.length && res.write(c) === false) { r.pause(); res.once("drain", function () { r.resume(); }); } /* TV yavaşsa beklenir; bellek şişmez */
+        pos += c.length; lastData = Date.now();
+        if (failPos >= 0 && pos - failPos > 1048576) { retries = 0; failPos = -1; } /* son kopmadan beri 1 MB ilerlediyse sayaç sıfırlanır */
+        if (c.length && res.write(c) === false) r.pause(); /* TV yavaşsa beklenir (onDrain sürdürür); bellek şişmez */
       });
-      r.on("end", once(function () { if (closed) return; if (pos > end) return res.end(); next(); }));
+      r.on("end", once(function () { curResp = null; if (closed) return; if (pos > end) { clearInterval(watch); return res.end(); } next(); }));
       r.on("error", once(function (e) { fail(e.code || e.message); }));
       r.on("aborted", once(function () { fail("kaynak bağlantıyı kesti"); }));
     });
